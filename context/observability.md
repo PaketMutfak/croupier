@@ -30,14 +30,31 @@ Sentry's `AsyncioIntegration` is left out of the integrations passed through lit
 
 **Reason:** FastStream logs every handler failure on its own `faststream` logger. The auto-enabled `LoggingIntegration` would promote that ERROR record to a second event with no exception and no `correlation_id`, duplicating the one `SentryMiddleware` already emits. The middleware event is the canonical one.
 
+## Prometheus, OpenTelemetry and Pyroscope are left out
+
+**Id:** 6737dff3-577c-4e0a-b313-546ed9d053bf
+**Type:** decision
+**Status:** active
+**Evidence:** confirmed
+**Source:** maintainer decision, 2026-12-06; issue #46; `CLAUDE.md` (Key Dependencies)
+**Revisit when:** Croupier is deployed somewhere pull-based scraping works, or gets downstream hops to trace
+
+Only the `faststream-logging` and `faststream-sentry` extras of lite-bootstrap are used.
+
+**Reason:** Croupier runs on branch computers, which are NAT'd edge hosts where pull-based scraping is impractical, and it has no downstream hops to stitch into traces. Continuous profiling adds little because the service is I/O-bound on the printer socket.
+
+**Rejected alternatives:**
+- Prometheus metrics and OpenTelemetry tracing, for the reasons above.
+- Continuous profiling with Pyroscope. It was deferred to issue #46 and then declined there: Croupier does not need it.
+
 ## Prometheus, OpenTelemetry and Pyroscope extras are omitted
 
 **Id:** d00762d2-32a8-49e8-870b-84a828e16601
 **Type:** decision
-**Status:** needs-review
+**Status:** superseded
+**Superseded by:** 6737dff3-577c-4e0a-b313-546ed9d053bf
 **Evidence:** confirmed
 **Source:** `CLAUDE.md` (Key Dependencies); tracking issue #46 for profiling
-**Verification:** contradicted — `CLAUDE.md` (Key Dependencies) now says continuous profiling with Pyroscope was considered and declined in #46, because the service is I/O-bound on the printer socket; this entry still calls it deferred
 **Revisit when:** Croupier is deployed somewhere pull-based scraping works, gets downstream hops to trace, or issue #46 (continuous profiling with Pyroscope) is picked up
 
 Only the `faststream-logging` and `faststream-sentry` extras of lite-bootstrap are used.

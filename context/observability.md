@@ -34,9 +34,10 @@ Sentry's `AsyncioIntegration` is left out of the integrations passed through lit
 
 **Id:** d00762d2-32a8-49e8-870b-84a828e16601
 **Type:** decision
-**Status:** active
+**Status:** needs-review
 **Evidence:** confirmed
 **Source:** `CLAUDE.md` (Key Dependencies); tracking issue #46 for profiling
+**Verification:** contradicted — `CLAUDE.md` (Key Dependencies) now says continuous profiling with Pyroscope was considered and declined in #46, because the service is I/O-bound on the printer socket; this entry still calls it deferred
 **Revisit when:** Croupier is deployed somewhere pull-based scraping works, gets downstream hops to trace, or issue #46 (continuous profiling with Pyroscope) is picked up
 
 Only the `faststream-logging` and `faststream-sentry` extras of lite-bootstrap are used.
@@ -44,3 +45,52 @@ Only the `faststream-logging` and `faststream-sentry` extras of lite-bootstrap a
 **Reason:** Croupier runs on branch computers, which are NAT'd edge hosts where pull-based scraping is impractical, and it has no downstream hops to stitch into traces.
 
 **Rejected alternative:** Prometheus metrics and OpenTelemetry tracing, for the reasons above. Continuous profiling with Pyroscope is not rejected, only deferred; it is tracked as future work in issue #46.
+
+## Reconnect errors from aio-pika and aiormq are breadcrumbs, not events
+
+**Id:** 55442164-5203-4161-8261-cd63f6b440a3
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** Sentry audit 2026-12-06 (CROUPIER-4, CROUPIER-A, CROUPIER-B: about 2,050 of 2,470 events in 90 days)
+**See:** queue-topology.md#a-receipt-whose-correlation-id-was-already-printed-is-acked-not-printed-again — 82a8d07d-b06a-4240-a00c-ab0b8f2c2e2b — as of 2026-12-06
+**Revisit when:** a RabbitMQ outage after startup goes unnoticed, or aio-pika stops logging recovered reconnects at ERROR
+
+`croupier.telemetry.before_send` drops events from the `aio_pika.robust_connection`, `aio_pika.tools` and `aiormq.connection` loggers. Their records stay breadcrumbs.
+
+**Reason:** the robust connection logs at ERROR on every reconnect and then recovers by itself. Branch computers are NAT'd edge hosts with flaky links, so these were most of Croupier's events and part of the org-wide error quota. A redelivery after a channel drop is handled by the printed-receipt check, not by a person reading these events.
+
+**Rejected alternative:** `ignore_logger` for these loggers, as is done for `faststream`. It also drops the breadcrumbs, and the reconnects are useful context on the next real event, such as a printer failure.
+
+**Consequence:** a broker that stays unreachable after startup is no longer reported. A broker unreachable at startup still is, through the lifespan failure below.
+
+## Lifespan startup tracebacks are titled by their exception
+
+**Id:** 5d0c0068-43d7-4648-876b-b954fc5e1539
+**Type:** workaround
+**Status:** active
+**Evidence:** inferred
+**Source:** Sentry audit 2026-12-06 (CROUPIER-9); FastStream's `AsgiFastStream.lifespan` and uvicorn's `LifespanOn.send` read from source
+**Revisit when:** FastStream reports lifespan failures with an exception object instead of traceback text
+
+`before_send` rewrites `uvicorn.error` events whose message is a traceback: the last line becomes the title, the fingerprint is the exception type, and the full traceback moves to `extra`.
+
+**Reason:** FastStream sends a startup failure to uvicorn as formatted traceback text, which uvicorn logs as the message. Every startup failure was titled "Traceback (most recent call last):" and grouped into one issue, whatever the cause.
+
+## Events carry the git commit as their release
+
+**Id:** 37dd3261-6c7e-4222-8413-7350f10e0ef5
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** Sentry audit 2026-12-06 (no event had a release)
+**See:** distribution.md#self-updating-standalone-executables-built-by-the-runner-package — 0437158b-02ed-4cc8-a08a-74d00a998ee4 — as of 2026-12-06
+**Revisit when:** the runner pins Croupier versions, or the package version starts changing per release
+
+The Sentry release and lite-bootstrap's `service_version` are `croupier@<commit>`, read from the `vcs_info` in the installed package's PEP 610 `direct_url.json`. Without a commit (a local or editable install) they fall back to `croupier@<version>`.
+
+**Reason:** each launch installs the latest Croupier from git, so branch computers can run different commits and the package version is always 0.1.0.
+
+**Rejected alternatives:**
+- The package version. It never changes.
+- The Sentry SDK's own release detection. It reads git or environment variables, and branch computers have neither.

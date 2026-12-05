@@ -2,6 +2,7 @@ import asyncio
 import atexit
 import ctypes
 import logging
+import socket
 import sys
 from contextlib import contextmanager
 from functools import partial
@@ -32,6 +33,8 @@ from croupier.printing import connect_network
 from croupier.printing import print_receipt
 from croupier.settings import Settings
 from croupier.settings import load_settings
+from croupier.telemetry import before_send
+from croupier.telemetry import release_name
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -272,9 +275,11 @@ def create_app(
     (structlog, Sentry init); call once per process.
     """
     settings = settings if settings is not None else load_settings()
+    release = release_name()
     config = FastStreamConfig(
         application=AsgiFastStream(build_broker(settings, connect)),
         service_name="croupier",
+        service_version=release,
         service_environment=settings.sentry_environment,
         # Required for the LoggingInstrument to take effect (structlog ->
         # JSON stdout). Toggle if a future requirement asks for plain
@@ -291,11 +296,41 @@ def create_app(
         # Process-wide Sentry tags. lite-bootstrap calls sentry_sdk.set_tags()
         # after init.
         sentry_tags={"queue_name": settings.queue_name},
+        sentry_before_send=before_send,
+        sentry_additional_params={"release": release},
     )
     return FastStreamBootstrapper(config).bootstrap()
 
 
+HTTP_HOST = "127.0.0.1"
+HTTP_PORT = 8000
+
+
+def bind_http_socket() -> socket.socket | None:
+    """Bind the health endpoint's socket, or return ``None`` if the port is taken.
+
+    uvicorn runs the lifespan (which starts consuming the receipt queue) before
+    it binds, so a second launch on the same computer would consume receipts
+    until the bind failed. Binding first makes a second launch exit before it
+    touches the broker. ``socket.create_server`` leaves ``SO_REUSEADDR`` off on
+    Windows, where it would let two processes share the port.
+    """
+    try:
+        return socket.create_server((HTTP_HOST, HTTP_PORT))
+    except OSError:
+        logger.exception(
+            "port %s:%s is already in use; another Croupier is probably running "
+            "on this computer",
+            HTTP_HOST,
+            HTTP_PORT,
+        )
+        return None
+
+
 def main() -> None:
     app = create_app()
+    sock = bind_http_socket()
+    if sock is None:
+        sys.exit(1)
     disable_console_quick_edit()
-    uvicorn.run(app)
+    uvicorn.Server(uvicorn.Config(app)).run(sockets=[sock])

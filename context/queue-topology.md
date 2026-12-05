@@ -69,4 +69,20 @@ The ack goes out only after `print_receipt` returns, so a channel drop between t
 - Skipping only messages with RabbitMQ's `redelivered` flag. Not chosen: skipping on every message with a known id also catches a producer publishing the same id twice.
 - A fixed cap on the number of ids instead of 24 hours. Not chosen; retention is by time.
 
-**Consequence:** the gap between the print and the record remains (a crash right after printing), and a second Croupier process on the same PC (CROUPIER-5) has its own memory, so it is not covered here.
+**Consequence:** the gap between the print and the record remains (a crash right after printing), and a second Croupier process on the same PC (CROUPIER-5) has its own memory, so it is not covered here. Since 2026-12-06 a second process exits before it reaches the broker; see the next entry.
+
+## A second Croupier on the same computer exits before it consumes
+
+**Id:** a4e6f418-04c6-4874-8498-e62130250427
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** Sentry audit 2026-12-06 (CROUPIER-5, 85 events on 9 branch computers); uvicorn's startup order read from its source
+**See:** queue-topology.md#a-receipt-whose-correlation-id-was-already-printed-is-acked-not-printed-again — 82a8d07d-b06a-4240-a00c-ab0b8f2c2e2b — as of 2026-12-06
+**Revisit when:** the HTTP host or port becomes configurable, or Croupier stops serving HTTP
+
+`main()` binds `127.0.0.1:8000` itself before uvicorn starts and exits with an error event ("another Croupier is probably running") when the port is taken.
+
+**Reason:** uvicorn runs the ASGI lifespan, which connects to RabbitMQ and starts consuming the receipt queue, before it binds the port. A second launch therefore consumed receipts until the bind failed, with its own in-memory list of printed receipts. Why branch computers start Croupier twice is unknown.
+
+**Rejected alternative:** leaving the bind to uvicorn and only rewording the error. It would keep the brief second consumer.

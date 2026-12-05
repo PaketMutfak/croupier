@@ -81,7 +81,7 @@ The ack goes out only after `print_receipt` returns, so a channel drop between t
 **See:** queue-topology.md#a-receipt-whose-correlation-id-was-already-printed-is-acked-not-printed-again — 82a8d07d-b06a-4240-a00c-ab0b8f2c2e2b — as of 2026-12-06
 **Revisit when:** the HTTP host or port becomes configurable, or Croupier stops serving HTTP
 
-`main()` binds `127.0.0.1:8000` itself before uvicorn starts and exits with an error event ("another Croupier is probably running") when the port is taken.
+`main()` binds `127.0.0.1:8000` itself before uvicorn starts and exits with an error event ("another Croupier is probably running") when the port is taken. Running `create_app` through `uvicorn --factory` skips this guard.
 
 **Reason:** uvicorn runs the ASGI lifespan, which connects to RabbitMQ and starts consuming the receipt queue, before it binds the port. A second launch therefore consumed receipts until the bind failed, with its own in-memory list of printed receipts. Why branch computers start Croupier twice is unknown.
 

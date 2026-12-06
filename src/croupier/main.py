@@ -1,9 +1,12 @@
 import asyncio
 import atexit
 import ctypes
+import errno
 import logging
+import socket
 import sys
 from contextlib import contextmanager
+from contextlib import suppress
 from functools import partial
 from typing import TYPE_CHECKING
 from typing import Any
@@ -24,6 +27,7 @@ from faststream.rabbit.annotations import RabbitMessage  # noqa: TC002
 from lite_bootstrap import FastStreamBootstrapper
 from lite_bootstrap import FastStreamConfig
 from sentry_sdk.integrations.logging import ignore_logger
+from uvicorn.main import STARTUP_FAILURE
 
 from croupier.printed import PrintedReceipts
 from croupier.printing import Message
@@ -32,6 +36,8 @@ from croupier.printing import connect_network
 from croupier.printing import print_receipt
 from croupier.settings import Settings
 from croupier.settings import load_settings
+from croupier.telemetry import before_send
+from croupier.telemetry import release_name
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -272,9 +278,11 @@ def create_app(
     (structlog, Sentry init); call once per process.
     """
     settings = settings if settings is not None else load_settings()
+    release = release_name()
     config = FastStreamConfig(
         application=AsgiFastStream(build_broker(settings, connect)),
         service_name="croupier",
+        service_version=release,
         service_environment=settings.sentry_environment,
         # Required for the LoggingInstrument to take effect (structlog ->
         # JSON stdout). Toggle if a future requirement asks for plain
@@ -291,11 +299,63 @@ def create_app(
         # Process-wide Sentry tags. lite-bootstrap calls sentry_sdk.set_tags()
         # after init.
         sentry_tags={"queue_name": settings.queue_name},
+        sentry_before_send=before_send,
+        sentry_additional_params={"release": release},
     )
     return FastStreamBootstrapper(config).bootstrap()
 
 
+HTTP_HOST = "127.0.0.1"
+HTTP_PORT = 8000
+# Windows reports a taken port as WSAEADDRINUSE, which is not errno.EADDRINUSE.
+_ADDRESS_IN_USE = frozenset({errno.EADDRINUSE, 10048})
+
+
+def bind_http_socket() -> socket.socket | None:
+    """Bind the health endpoint's socket, or return ``None`` if it cannot be bound.
+
+    uvicorn runs the lifespan (which starts consuming the receipt queue) before
+    its own bind, so a second launch on the same computer would consume
+    receipts until that bind failed. Binding here first makes a second launch
+    exit before it touches the broker. ``socket.create_server`` sets
+    ``SO_REUSEADDR`` only on POSIX, where it lets a restart reuse a port in
+    TIME_WAIT but still refuses a port another process is listening on; on
+    Windows it is left off, because there it would let two processes share
+    the port.
+    """
+    try:
+        return socket.create_server((HTTP_HOST, HTTP_PORT))
+    except OSError as exc:
+        if exc.errno in _ADDRESS_IN_USE:
+            logger.exception(
+                "port %s:%s is already in use; another Croupier is probably "
+                "running on this computer",
+                HTTP_HOST,
+                HTTP_PORT,
+            )
+        else:
+            logger.exception("could not bind %s:%s", HTTP_HOST, HTTP_PORT)
+        return None
+
+
 def main() -> None:
+    """Run the worker: bind the HTTP port, then serve the app on it.
+
+    Exits 1 if the port cannot be bound and ``STARTUP_FAILURE`` (3) if the
+    lifespan fails to start, as ``uvicorn.run`` does. The port guard lives
+    here, so ``uvicorn --factory`` does not get it.
+    """
     app = create_app()
+    sock = bind_http_socket()
+    if sock is None:
+        sys.exit(1)
     disable_console_quick_edit()
-    uvicorn.run(app)
+    server = uvicorn.Server(uvicorn.Config(app, host=HTTP_HOST, port=HTTP_PORT))
+    # uvicorn skips its "running on" line when it is handed a socket.
+    logger.info("HTTP socket bound on http://%s:%s", HTTP_HOST, HTTP_PORT)
+    # uvicorn re-raises SIGINT after a graceful shutdown; uvicorn.run swallows
+    # the KeyboardInterrupt that follows, so do the same.
+    with suppress(KeyboardInterrupt):
+        server.run(sockets=[sock])
+    if not server.started:
+        sys.exit(STARTUP_FAILURE)

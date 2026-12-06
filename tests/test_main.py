@@ -1,4 +1,7 @@
+import errno
 import logging
+import socket
+import sys
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import MagicMock
@@ -13,18 +16,24 @@ from faststream.exceptions import IgnoredException
 from faststream.message import StreamMessage
 from faststream.rabbit import RabbitBroker
 from faststream.rabbit import TestRabbitBroker
+from pydantic import HttpUrl
 from sentry_sdk.client import NonRecordingClient
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.transport import Transport
+from uvicorn.main import STARTUP_FAILURE
 
 from croupier.main import ENABLE_EXTENDED_FLAGS
 from croupier.main import ENABLE_QUICK_EDIT_MODE
 from croupier.main import ERROR_INVALID_HANDLE
+from croupier.main import HTTP_HOST
+from croupier.main import HTTP_PORT
 from croupier.main import INVALID_HANDLE_VALUE
 from croupier.main import SentryMiddleware
+from croupier.main import bind_http_socket
 from croupier.main import build_broker
 from croupier.main import create_app
 from croupier.main import disable_console_quick_edit
+from croupier.main import main
 from croupier.main import restore_console_mode
 
 if TYPE_CHECKING:
@@ -446,6 +455,37 @@ class TestCreateApp:
         app = create_app(settings)
         assert isinstance(app, AsgiFastStream)
 
+    def test_sentry_gets_release_and_before_send(self, settings: Settings) -> None:
+        with_dsn = settings.model_copy(
+            update={"sentry_dsn": HttpUrl("https://public@example.com/1")}
+        )
+        with patch("croupier.main.release_name", return_value="croupier@abc123"):
+            create_app(with_dsn)
+        options = sentry_sdk.get_client().options
+        assert options["release"] == "croupier@abc123"
+        # Goes through lite-bootstrap's before_send chain, as in production.
+        chain = options["before_send"]
+        transient = "error when creating transport: <AMQPConnectionError: refused>"
+        assert (
+            chain(
+                {
+                    "logger": "aiormq.connection",
+                    "logentry": {"message": transient, "formatted": transient},
+                },
+                {},
+            )
+            is None
+        )
+        traceback_text = "Traceback (most recent call last):\n  x\nValueError: boom\n"
+        retitled = chain(
+            {
+                "logger": "uvicorn.error",
+                "logentry": {"message": traceback_text, "formatted": traceback_text},
+            },
+            {},
+        )
+        assert retitled["logentry"]["formatted"] == "ValueError: boom"
+
 
 class TestDlqPropagationThroughMiddleware:
     """SentryMiddleware must re-raise unhandled exceptions.
@@ -492,6 +532,105 @@ class TestSentryNoiseControl:
         logging.getLogger("croupier.main").error("still captured")
         sentry_sdk.flush(timeout=2)
         assert len(recording_transport.events) == 1
+
+
+class TestBindHttpSocket:
+    @pytest.mark.parametrize("code", [errno.EADDRINUSE, 10048])
+    def test_taken_port_names_a_second_croupier(
+        self, code: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with (
+            patch(
+                "croupier.main.socket.create_server",
+                side_effect=OSError(code, "in use"),
+            ),
+            caplog.at_level(logging.ERROR, logger="croupier.main"),
+        ):
+            assert bind_http_socket() is None
+        assert "another Croupier is probably running" in caplog.text
+
+    def test_other_bind_errors_are_not_called_a_second_croupier(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with (
+            patch(
+                "croupier.main.socket.create_server",
+                side_effect=OSError(10013, "forbidden"),
+            ),
+            caplog.at_level(logging.ERROR, logger="croupier.main"),
+        ):
+            assert bind_http_socket() is None
+        assert "could not bind" in caplog.text
+        assert "another Croupier" not in caplog.text
+
+    def test_second_bind_on_same_port_fails(self) -> None:
+        with patch("croupier.main.HTTP_PORT", 0):
+            first = bind_http_socket()
+        assert first is not None
+        try:
+            port = first.getsockname()[1]
+            with patch("croupier.main.HTTP_PORT", port):
+                assert bind_http_socket() is None
+        finally:
+            first.close()
+
+    def test_reuse_address_only_on_posix(self) -> None:
+        with patch("croupier.main.HTTP_PORT", 0):
+            sock = bind_http_socket()
+        assert sock is not None
+        try:
+            reuse = sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR)
+            assert bool(reuse) is (sys.platform != "win32")
+        finally:
+            sock.close()
+
+
+class TestMain:
+    @staticmethod
+    def _run_main(
+        *, started: bool, run_error: BaseException | None = None
+    ) -> MagicMock:
+        sock = MagicMock()
+        server = MagicMock()
+        server.started = started
+        if run_error is not None:
+            server.run.side_effect = run_error
+        with (
+            patch("croupier.main.create_app") as create,
+            patch("croupier.main.bind_http_socket", return_value=sock),
+            patch("croupier.main.disable_console_quick_edit") as quick_edit,
+            patch("croupier.main.uvicorn.Config") as config,
+            patch("croupier.main.uvicorn.Server", return_value=server),
+        ):
+            main()
+        config.assert_called_once_with(
+            create.return_value, host=HTTP_HOST, port=HTTP_PORT
+        )
+        quick_edit.assert_called_once()
+        server.run.assert_called_once_with(sockets=[sock])
+        return server
+
+    def test_serves_the_app_on_the_bound_socket(self) -> None:
+        self._run_main(started=True)
+
+    def test_ctrl_c_after_graceful_shutdown_is_swallowed(self) -> None:
+        self._run_main(started=True, run_error=KeyboardInterrupt())
+
+    def test_failed_startup_exits_with_startup_failure(self) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            self._run_main(started=False)
+        assert exc_info.value.code == STARTUP_FAILURE
+
+    def test_exits_before_serving_when_port_cannot_be_bound(self) -> None:
+        with (
+            patch("croupier.main.create_app"),
+            patch("croupier.main.bind_http_socket", return_value=None),
+            patch("croupier.main.uvicorn.Server") as server,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+        assert exc_info.value.code == 1
+        server.assert_not_called()
 
 
 class TestDisableConsoleQuickEdit:

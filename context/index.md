@@ -26,6 +26,8 @@
 
 ## C
 
+- [ci.md](ci.md) — why the PR-title check runs on pull_request
+
 ## D
 
 - [distribution.md](distribution.md) — how Croupier is shipped and updated on branch computers

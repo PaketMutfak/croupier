@@ -86,3 +86,23 @@ The ack goes out only after `print_receipt` returns, so a channel drop between t
 **Reason:** uvicorn runs the ASGI lifespan, which connects to RabbitMQ and starts consuming the receipt queue, before it binds the port. A second launch therefore consumed receipts until the bind failed, with its own in-memory list of printed receipts. Why branch computers start Croupier twice is unknown.
 
 **Rejected alternative:** leaving the bind to uvicorn and only rewording the error. It would keep the brief second consumer.
+
+## Croupier checks the receipt queue before it serves
+
+**Id:** 88975a94-628f-418f-a0a6-03212ce4b2bf
+**Type:** decision
+**Status:** active
+**Evidence:** confirmed
+**Source:** issue #152; local run against RabbitMQ, 2026-12-07 and 2026-12-18; FastStream's ASGI lifespan read from its source
+**See:** queue-topology.md#a-second-croupier-on-the-same-computer-exits-before-it-consumes — a4e6f418-04c6-4874-8498-e62130250427 — as of 2026-12-18
+**Revisit when:** FastStream fails its lifespan when a subscriber cannot start, the queue is deleted while Croupier runs and nobody notices, or something on the branch starts polling `/health/`
+
+After binding the port, `main()` connects to RabbitMQ once and declares the receipt queue passively. If RabbitMQ answers that the queue does not exist, Croupier logs an error naming the queue and exits with code 3 before it serves. If RabbitMQ cannot be reached, it retries every 10 seconds for as long as it takes: the first failure is logged at ERROR, so it reaches Sentry once, and the retries at WARNING. A passive declare never creates anything, so the producing side still owns the topology. `uvicorn --factory` skips the check, as it skips the port guard.
+
+**Reason:** FastStream reports the lifespan started before its broker reaches the queue. A missing queue was only logged, the process kept running, `/health/` said healthy and nothing consumed: a branch looked fine while printing nothing (CROUPIER-9 was one). Nobody watches the console or polls `/health/` on a branch, so a process that stops, with one clearly titled Sentry event, is the signal that gets noticed.
+
+**Rejected alternatives:**
+- `/health/` reporting false while the subscriber is not running. Nothing on a branch polls it.
+- Exiting when RabbitMQ is unreachable at startup. A branch's connection often drops for a while, and nothing restarts Croupier, so it would stay down after the link came back.
+
+**Consequence:** a queue deleted while Croupier runs is still not caught; the reconnect fails, the event is kept (see observability.md#transient-reconnect-errors-from-aio-pika-and-aiormq-are-breadcrumbs-not-events — 55442164-5203-4161-8261-cd63f6b440a3 — as of 2026-12-18), and the process keeps running. The operator messages are in English, like the rest of the log.

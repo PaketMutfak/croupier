@@ -13,8 +13,11 @@ from typing import Any
 from typing import NoReturn
 from typing import override
 
+import aio_pika
 import sentry_sdk
 import uvicorn
+from aiormq.exceptions import AMQPConnectionError
+from aiormq.exceptions import ChannelNotFoundEntity
 from faststream import AckPolicy
 from faststream import BaseMiddleware
 from faststream.asgi import AsgiFastStream
@@ -338,18 +341,77 @@ def bind_http_socket() -> socket.socket | None:
         return None
 
 
-def main() -> None:
-    """Run the worker: bind the HTTP port, then serve the app on it.
+QUEUE_CHECK_RETRY_SECONDS = 10.0
+QUEUE_CHECK_TIMEOUT_SECONDS = 10.0
 
-    Exits 1 if the port cannot be bound and ``STARTUP_FAILURE`` (3) if the
-    lifespan fails to start, as ``uvicorn.run`` does. The port guard lives
-    here, so ``uvicorn --factory`` does not get it.
+
+async def wait_for_receipt_queue(
+    settings: Settings, retry_delay: float = QUEUE_CHECK_RETRY_SECONDS
+) -> bool:
+    """Wait until RabbitMQ is reachable, then report whether the receipt queue exists.
+
+    FastStream reports startup complete before its subscriber reaches the queue,
+    so a missing queue only gets logged and the worker keeps running, healthy
+    but consuming nothing. This passive declare asks RabbitMQ whether the queue
+    exists and never creates it: the producing side owns the topology.
+
+    An unreachable broker is retried for as long as it takes, since a branch's
+    connection often drops for a while. The first failed attempt is logged at
+    ERROR so it reaches Sentry once; the retries after it are warnings.
     """
-    app = create_app()
+    queue = settings.queue_name
+    broker = f"{settings.queue_url.host}:{settings.queue_url.port}"
+    first_attempt = True
+    while True:
+        try:
+            connection = await aio_pika.connect(
+                settings.queue_url.unicode_string(),
+                timeout=QUEUE_CHECK_TIMEOUT_SECONDS,
+            )
+        except (AMQPConnectionError, OSError) as exc:
+            log = logger.error if first_attempt else logger.warning
+            log(
+                "cannot reach RabbitMQ at %s (%r); retrying in %.0f seconds",
+                broker,
+                exc,
+                retry_delay,
+            )
+            first_attempt = False
+            await asyncio.sleep(retry_delay)
+            continue
+        async with connection:
+            channel = await connection.channel()
+            try:
+                await channel.declare_queue(queue, passive=True)
+            except ChannelNotFoundEntity:
+                logger.error(  # noqa: TRY400 - the traceback adds nothing here
+                    "receipt queue %s does not exist on RabbitMQ at %s; check "
+                    "queue_name in this computer's settings file",
+                    queue,
+                    broker,
+                )
+                return False
+        logger.info("receipt queue %s found on RabbitMQ at %s", queue, broker)
+        return True
+
+
+def main() -> None:
+    """Run the worker: bind the HTTP port, check the queue, then serve the app.
+
+    Exits 1 if the port cannot be bound. Exits ``STARTUP_FAILURE`` (3) if the
+    receipt queue does not exist, or if the lifespan fails before it reports
+    startup complete, as ``uvicorn.run`` does. The port guard and the queue
+    check live here, so ``uvicorn --factory`` gets neither.
+    """
+    settings = load_settings()
+    app = create_app(settings)
     sock = bind_http_socket()
     if sock is None:
         sys.exit(1)
     disable_console_quick_edit()
+    if not asyncio.run(wait_for_receipt_queue(settings)):
+        sock.close()
+        sys.exit(STARTUP_FAILURE)
     server = uvicorn.Server(uvicorn.Config(app, host=HTTP_HOST, port=HTTP_PORT))
     # uvicorn skips its "running on" line when it is handed a socket.
     logger.info("HTTP socket bound on http://%s:%s", HTTP_HOST, HTTP_PORT)

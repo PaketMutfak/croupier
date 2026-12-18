@@ -4,11 +4,14 @@ import socket
 import sys
 from typing import TYPE_CHECKING
 from typing import Any
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
 import sentry_sdk
+from aiormq.exceptions import AMQPConnectionError
+from aiormq.exceptions import ChannelNotFoundEntity
 from escpos.printer import Dummy
 from faststream import AckPolicy
 from faststream.asgi import AsgiFastStream
@@ -35,6 +38,7 @@ from croupier.main import create_app
 from croupier.main import disable_console_quick_edit
 from croupier.main import main
 from croupier.main import restore_console_mode
+from croupier.main import wait_for_receipt_queue
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -596,9 +600,11 @@ class TestMain:
         if run_error is not None:
             server.run.side_effect = run_error
         with (
+            patch("croupier.main.load_settings"),
             patch("croupier.main.create_app") as create,
             patch("croupier.main.bind_http_socket", return_value=sock),
             patch("croupier.main.disable_console_quick_edit") as quick_edit,
+            patch("croupier.main.wait_for_receipt_queue", AsyncMock(return_value=True)),
             patch("croupier.main.uvicorn.Config") as config,
             patch("croupier.main.uvicorn.Server", return_value=server),
         ):
@@ -622,15 +628,107 @@ class TestMain:
         assert exc_info.value.code == STARTUP_FAILURE
 
     def test_exits_before_serving_when_port_cannot_be_bound(self) -> None:
+        check = AsyncMock()
         with (
+            patch("croupier.main.load_settings"),
             patch("croupier.main.create_app"),
             patch("croupier.main.bind_http_socket", return_value=None),
+            patch("croupier.main.wait_for_receipt_queue", check),
             patch("croupier.main.uvicorn.Server") as server,
             pytest.raises(SystemExit) as exc_info,
         ):
             main()
         assert exc_info.value.code == 1
+        check.assert_not_called()
         server.assert_not_called()
+
+    def test_exits_with_startup_failure_when_queue_is_missing(self) -> None:
+        sock = MagicMock()
+        with (
+            patch("croupier.main.load_settings"),
+            patch("croupier.main.create_app"),
+            patch("croupier.main.bind_http_socket", return_value=sock),
+            patch("croupier.main.disable_console_quick_edit"),
+            patch(
+                "croupier.main.wait_for_receipt_queue", AsyncMock(return_value=False)
+            ),
+            patch("croupier.main.uvicorn.Server") as server,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+        assert exc_info.value.code == STARTUP_FAILURE
+        sock.close.assert_called_once()
+        server.assert_not_called()
+
+
+def _amqp_connection(*, queue_missing: bool = False) -> MagicMock:
+    channel = MagicMock()
+    channel.declare_queue = AsyncMock(
+        side_effect=ChannelNotFoundEntity("NOT_FOUND - no queue")
+        if queue_missing
+        else None
+    )
+    connection = MagicMock()
+    connection.channel = AsyncMock(return_value=channel)
+    connection.__aenter__ = AsyncMock(return_value=connection)
+    connection.__aexit__ = AsyncMock(return_value=None)
+    return connection
+
+
+class TestWaitForReceiptQueue:
+    async def test_existing_queue_is_reported_found(
+        self, settings: Settings, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        connection = _amqp_connection()
+        with (
+            patch("croupier.main.aio_pika.connect", AsyncMock(return_value=connection)),
+            caplog.at_level(logging.INFO, logger="croupier.main"),
+        ):
+            assert await wait_for_receipt_queue(settings) is True
+        channel = connection.channel.return_value
+        channel.declare_queue.assert_awaited_once_with(
+            settings.queue_name, passive=True
+        )
+        connection.__aexit__.assert_awaited_once()
+        assert f"receipt queue {settings.queue_name} found" in caplog.text
+
+    async def test_missing_queue_is_an_error(
+        self, settings: Settings, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        connection = _amqp_connection(queue_missing=True)
+        with (
+            patch("croupier.main.aio_pika.connect", AsyncMock(return_value=connection)),
+            caplog.at_level(logging.INFO, logger="croupier.main"),
+        ):
+            assert await wait_for_receipt_queue(settings) is False
+        connection.__aexit__.assert_awaited_once()
+        [record] = caplog.records
+        assert record.levelno == logging.ERROR
+        assert f"receipt queue {settings.queue_name} does not exist" in record.message
+
+    async def test_unreachable_broker_is_retried_and_reported_once(
+        self, settings: Settings, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        connect = AsyncMock(
+            side_effect=[
+                AMQPConnectionError("refused"),
+                ConnectionRefusedError(111, "refused"),
+                _amqp_connection(),
+            ]
+        )
+        with (
+            patch("croupier.main.aio_pika.connect", connect),
+            caplog.at_level(logging.INFO, logger="croupier.main"),
+        ):
+            assert await wait_for_receipt_queue(settings, retry_delay=0) is True
+        assert connect.await_count == 3
+        assert [r.levelno for r in caplog.records] == [
+            logging.ERROR,
+            logging.WARNING,
+            logging.INFO,
+        ]
+        assert "cannot reach RabbitMQ" in caplog.records[0].message
+        assert settings.queue_url.unicode_string() not in caplog.text
 
 
 class TestDisableConsoleQuickEdit:

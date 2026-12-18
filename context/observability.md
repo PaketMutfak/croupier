@@ -81,7 +81,7 @@ Only the `faststream-logging` and `faststream-sentry` extras of lite-bootstrap a
 - `ignore_logger` for these loggers, as is done for `faststream`. It also drops the breadcrumbs, and the reconnects are useful context on the next real event, such as a printer failure.
 - Dropping every event from these loggers. It also hid broker-side closes, protocol errors and a deleted queue, which do not recover by themselves.
 
-**Consequence:** a broker that stays unreachable after startup was never reliably reported (the reconnect attempt is a WARNING), and now its incidental ERROR records are not either. A broker unreachable at startup still is, through the lifespan failure below.
+**Consequence:** a broker that stays unreachable after startup was never reliably reported (the reconnect attempt is a WARNING), and now its incidental ERROR records are not either. A broker unreachable at startup is reported once, by the startup queue check (see queue-topology.md#croupier-checks-the-receipt-queue-before-it-serves — 88975a94-628f-418f-a0a6-03212ce4b2bf — as of 2026-12-18).
 
 ## Lifespan tracebacks are titled by their exception
 

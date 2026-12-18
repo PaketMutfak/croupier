@@ -54,7 +54,7 @@
 
 ## O
 
-- [observability.md](observability.md) — Sentry noise control and which lite-bootstrap extras are left out
+- [observability.md](observability.md) — Sentry noise control, event shaping, the release name and which lite-bootstrap extras are left out
 
 ## P
 
